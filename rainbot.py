@@ -16,6 +16,27 @@ MPV_SOCKET = "/home/sids/rainbot_mpv_socket"
 YTDLP_PATH = "/home/sids/stacks/rainbot/yt-dlp"
 DOWNLOAD_DIR = "downloads"
 
+# Media extensions we recognize in the library (yt-dlp may produce any of these depending on mode)
+MEDIA_EXTS = (".mp3", ".m4a", ".opus", ".webm", ".ogg", ".oga", ".aac", ".flac", ".wav", ".mp4", ".mkv")
+
+# Download mode:
+#   audio - native bestaudio stream, no ffmpeg transcode (fastest)
+#   remux - stream-copy audio into a single .m4a container (no re-encode)
+#   video - download full video (mpv plays it; bandwidth-heavy)
+VALID_MODES = ("audio", "remux", "video")
+DEFAULT_DOWNLOAD_MODE = os.environ.get("DOWNLOAD_MODE", "audio")
+MODE_FILE = os.path.join(DOWNLOAD_DIR, ".mode")
+PLAYBACK_FILE = os.path.join(DOWNLOAD_DIR, ".playback")
+
+# Bluetooth device + SSH keepalive configuration
+BT_DEVICE_MAC = os.environ.get("BT_DEVICE_MAC", "")
+SSH_KEEPALIVE_TARGET = os.environ.get("SSH_KEEPALIVE_TARGET", "localhost")
+SSH_KEEPALIVE_ENABLED = os.environ.get("SSH_KEEPALIVE_ENABLED", "1").strip().lower() not in ("0", "false", "no", "")
+# Optional explicit user/key so the session doesn't silently depend on which user
+# the bot runs as or on ssh's default key discovery. Empty => use ssh defaults.
+SSH_KEEPALIVE_USER = os.environ.get("SSH_KEEPALIVE_USER", "")
+SSH_KEEPALIVE_KEY = os.environ.get("SSH_KEEPALIVE_KEY", "")
+
 # Setup logging
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -24,6 +45,60 @@ logging.basicConfig(
 
 # Ensure download directory exists
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
+def is_media(filename):
+    return filename.lower().endswith(MEDIA_EXTS)
+
+def resolved_ssh_target():
+    """Return the ssh destination, applying SSH_KEEPALIVE_USER if no user@ is set.
+    Empty user => rely on ssh's default (the user the bot process runs as)."""
+    target = SSH_KEEPALIVE_TARGET
+    if SSH_KEEPALIVE_USER and "@" not in target:
+        target = f"{SSH_KEEPALIVE_USER}@{target}"
+    return target
+
+def load_mode():
+    """Load the persisted download mode, falling back to the env default then 'audio'."""
+    try:
+        with open(MODE_FILE) as f:
+            mode = f.read().strip()
+            if mode in VALID_MODES:
+                return mode
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_DOWNLOAD_MODE if DEFAULT_DOWNLOAD_MODE in VALID_MODES else "audio"
+
+def save_mode(mode):
+    try:
+        with open(MODE_FILE, "w") as f:
+            f.write(mode)
+    except OSError as e:
+        logging.warning(f"Could not persist mode: {e}")
+
+def save_playback_state(filename, pos=0, paused=False):
+    """Persist the now-playing track so we can resume after a reboot."""
+    try:
+        with open(PLAYBACK_FILE, "w") as f:
+            json.dump({"file": filename, "pos": pos, "paused": paused}, f)
+    except OSError as e:
+        logging.warning(f"Could not persist playback state: {e}")
+
+def load_playback_state():
+    try:
+        with open(PLAYBACK_FILE) as f:
+            data = json.load(f)
+            if data.get("file"):
+                return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+# Runtime-switchable active download mode (changed via /mode, persisted to MODE_FILE)
+current_mode = load_mode()
+
+# Handle to the supervised SSH keepalive child process
+ssh_keepalive_proc = None
+ssh_keepalive_task = None
 
 async def check_allowed(update: Update):
     if not ALLOWED_USER_IDS:
@@ -52,12 +127,24 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     help_text = """
 🎧 **Rainbot Controls**
 
-/play - Resume playback
+/play - Resume playback (restores last track after a reboot)
 /pause - Pause playback
 /volup [amount] - Increase volume (default 10)
 /voldown [amount] - Decrease volume (default 10)
 /list - List downloaded files to play
+/mode [audio|remux|video] - Show/set download mode
 /update - Update yt-dlp to latest version
+
+🔵 **Bluetooth**
+/btconnect - Connect the BT device
+/btdisconnect - Disconnect the BT device
+/btreconnect - Kick a stuck connection (disconnect ➜ connect)
+/btstatus - Show BT connection status
+
+🔗 **Keepalive**
+/sshstatus - Show SSH keepalive session status
+/sshrestart - Restart the SSH keepalive session
+
 /help - Show this help message
 
 Send a **YouTube URL** to download and play.
@@ -84,11 +171,24 @@ async def send_mpv_command(command_list):
     except Exception as e:
         return False, str(e)
 
+def get_player_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("⏯ Play/Pause", callback_data="toggle_play")],
+        [InlineKeyboardButton("🔉 Vol -", callback_data="voldown"), InlineKeyboardButton("🔊 Vol +", callback_data="volup")]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
 async def play_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_allowed(update): return
     success, msg = await send_mpv_command(["set_property", "pause", False])
     if success:
-        await update.message.reply_text("▶️ Resumed.")
+        await update.message.reply_text("▶️ Resumed.", reply_markup=get_player_keyboard())
+        return
+
+    # mpv isn't running (e.g. after a reboot) — fall back to restoring the last track.
+    state = load_playback_state()
+    if state and os.path.exists(state["file"]):
+        await play_file(state["file"], update.message.reply_text, start_pos=state.get("pos", 0), paused=False)
     else:
         await update.message.reply_text(f"❌ Error: {msg}")
 
@@ -96,7 +196,7 @@ async def pause_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_allowed(update): return
     success, msg = await send_mpv_command(["set_property", "pause", True])
     if success:
-        await update.message.reply_text("⏸️ Paused.")
+        await update.message.reply_text("⏸️ Paused.", reply_markup=get_player_keyboard())
     else:
         await update.message.reply_text(f"❌ Error: {msg}")
 
@@ -138,20 +238,17 @@ async def volup_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def voldown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await change_volume(update, context, -10)
 
-async def play_file(filename, reply_func):
-    """Refactored logic to play a file using mpv."""
-    if not os.path.exists(filename):
-         await reply_func("❌ Error: File not found.")
-         return
-
-    # Kill existing mpv if running (rudimentary)
+async def _load_into_mpv(filename, start_pos=0, paused=False):
+    """Load a file into mpv (reusing a running instance or spawning one) and persist state."""
+    # Try to reuse a running mpv instance via IPC first
     ipc_success, _ = await send_mpv_command(["loadfile", filename, "replace"])
 
     if ipc_success:
         # Ensure it loops if reusing the instance
         await send_mpv_command(["set_property", "loop-file", "inf"])
-        # Ensure it unpauses if it was paused
-        await send_mpv_command(["set_property", "pause", False])
+        if start_pos and start_pos > 0:
+            await send_mpv_command(["seek", start_pos, "absolute"])
+        await send_mpv_command(["set_property", "pause", paused])
     else:
         # Start new MPV instance
         mpv_cmd = [
@@ -159,17 +256,35 @@ async def play_file(filename, reply_func):
             f"--input-ipc-server={MPV_SOCKET}",
             "--no-terminal",
             "--loop=inf",
-            filename
         ]
+        if start_pos and start_pos > 0:
+            mpv_cmd.append(f"--start={start_pos}")
+        if paused:
+            mpv_cmd.append("--pause")
+        mpv_cmd.append(filename)
 
         # We start it as a subprocess but don't wait for it
-        subprocess = await asyncio.create_subprocess_exec(
+        await asyncio.create_subprocess_exec(
             *mpv_cmd,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL
         )
 
-    await reply_func(f"🎶 Playing: {os.path.basename(filename)}")
+    # Remember what's playing so we can resume across restarts/reboots
+    save_playback_state(filename, start_pos, paused)
+
+async def play_file(filename, reply_func, start_pos=0, paused=False):
+    """Refactored logic to play a file using mpv."""
+    if not os.path.exists(filename):
+         await reply_func("❌ Error: File not found.")
+         return
+
+    await _load_into_mpv(filename, start_pos=start_pos, paused=paused)
+
+    try:
+        await reply_func(f"🎶 Playing: {os.path.basename(filename)}", reply_markup=get_player_keyboard())
+    except TypeError:
+        await reply_func(f"🎶 Playing: {os.path.basename(filename)}")
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_allowed(update): return
@@ -179,17 +294,24 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("That doesn't look like a YouTube link.")
         return
 
-    await update.message.reply_text("⏳ Downloading audio... please wait.")
+    await update.message.reply_text(f"⏳ Downloading ({current_mode})... please wait.")
 
     cmd = [
         YTDLP_PATH,
-        "-x", "--audio-format", "mp3",
         "-o", f"{DOWNLOAD_DIR}/%(title)s [%(id)s].%(ext)s",
         "--no-playlist",
-        "--print", "after_move:filepath", 
+        "--print", "after_move:filepath",
         "--no-simulate",
-        url
     ]
+    if current_mode == "audio":
+        # Native audio-only stream, no ffmpeg transcode (fastest)
+        cmd += ["-f", "bestaudio"]
+    elif current_mode == "remux":
+        # Stream-copy audio into a single .m4a container (no re-encode)
+        cmd += ["-f", "bestaudio", "--remux-video", "m4a"]
+    else:  # video
+        cmd += ["-f", "best"]
+    cmd.append(url)
 
     process = await asyncio.create_subprocess_exec(
         *cmd,
@@ -210,7 +332,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not os.path.exists(filename):
         # Fallback
-        files = [os.path.join(DOWNLOAD_DIR, f) for f in os.listdir(DOWNLOAD_DIR) if f.endswith('.mp3')]
+        files = [os.path.join(DOWNLOAD_DIR, f) for f in os.listdir(DOWNLOAD_DIR) if is_media(f)]
         if not files:
              await update.message.reply_text("❌ Error: Could not locate downloaded file.")
              return
@@ -289,7 +411,7 @@ async def update_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_allowed(update): return
 
-    files = [f for f in os.listdir(DOWNLOAD_DIR) if f.endswith('.mp3')]
+    files = [f for f in os.listdir(DOWNLOAD_DIR) if is_media(f)]
     if not files:
         await update.message.reply_text("📂 No files found.")
         return
@@ -308,17 +430,68 @@ async def list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
     await update.message.reply_text("📂 **Your Library**:", reply_markup=reply_markup)
 
+def get_mode_keyboard():
+    row = [
+        InlineKeyboardButton(("✅ " if m == current_mode else "") + m.capitalize(), callback_data=f"set_mode:{m}")
+        for m in VALID_MODES
+    ]
+    return InlineKeyboardMarkup([row])
+
+async def mode_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_allowed(update): return
+    global current_mode
+
+    if context.args:
+        requested = context.args[0].strip().lower()
+        if requested in VALID_MODES:
+            current_mode = requested
+            save_mode(current_mode)
+            await update.message.reply_text(f"✅ Download mode set to: *{current_mode}*", parse_mode="Markdown")
+        else:
+            await update.message.reply_text(f"Usage: /mode {'|'.join(VALID_MODES)}")
+        return
+
+    await update.message.reply_text(
+        f"⚙️ Current download mode: *{current_mode}*\n\n"
+        "• *audio* – native audio stream, no conversion (fastest)\n"
+        "• *remux* – single .m4a container (no re-encode)\n"
+        "• *video* – full video\n\n"
+        "Tap to change (applies to the next download):",
+        parse_mode="Markdown",
+        reply_markup=get_mode_keyboard(),
+    )
+
+async def change_volume_query(query, amount: int):
+    success, msg = await send_mpv_command(["add", "volume", amount])
+    if success:
+        _, vol_resp = await send_mpv_command(["get_property", "volume"])
+        try:
+            vol_data = json.loads(vol_resp)
+            new_vol = vol_data.get("data", "unknown")
+            try:
+                new_vol = int(float(new_vol))
+            except:
+                pass
+        except:
+            new_vol = "?"
+        
+        direction = "🔊" if amount > 0 else "🔉"
+        await query.answer(f"{direction} Volume: {new_vol}%")
+    else:
+        await query.answer(f"❌ Error: {msg}")
+
 async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_allowed(update): return
+    global current_mode
 
     query = update.callback_query
-    await query.answer()
-
     data = query.data
+
     if data.startswith("play:"):
+        await query.answer()
         try:
             idx = int(data.split(":")[1])
-            files = [f for f in os.listdir(DOWNLOAD_DIR) if f.endswith('.mp3')]
+            files = [f for f in os.listdir(DOWNLOAD_DIR) if is_media(f)]
             files.sort(key=lambda x: os.path.getmtime(os.path.join(DOWNLOAD_DIR, x)), reverse=True)
 
             if 0 <= idx < len(files):
@@ -328,13 +501,228 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.edit_message_text("❌ File not found (list might be outdated).")
         except Exception as e:
             await query.edit_message_text(f"❌ Error: {str(e)}")
+    elif data == "toggle_play":
+        success, pause_resp = await send_mpv_command(["get_property", "pause"])
+        if success:
+            try:
+                pause_data = json.loads(pause_resp)
+                is_paused = pause_data.get("data", False)
+                await send_mpv_command(["set_property", "pause", not is_paused])
+                state = "▶️ Resumed" if is_paused else "⏸️ Paused"
+                await query.answer(state)
+            except:
+                await query.answer("❌ Error reading state")
+        else:
+            # mpv isn't running (e.g. after a reboot) — restore the last track.
+            state = load_playback_state()
+            if state and os.path.exists(state["file"]):
+                await play_file(state["file"], query.edit_message_text, start_pos=state.get("pos", 0), paused=False)
+                await query.answer("▶️ Resumed")
+            else:
+                await query.answer(f"❌ Error: {pause_resp}")
+    elif data == "volup":
+        await change_volume_query(query, 10)
+    elif data == "voldown":
+        await change_volume_query(query, -10)
+    elif data.startswith("set_mode:"):
+        requested = data.split(":")[1]
+        if requested in VALID_MODES:
+            current_mode = requested
+            save_mode(current_mode)
+            await query.answer(f"Mode: {current_mode}")
+            try:
+                await query.edit_message_text(
+                    f"⚙️ Download mode set to: *{current_mode}* (applies to the next download).",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+        else:
+            await query.answer("Unknown mode")
+
+# ---------------------------------------------------------------------------
+# Bluetooth control
+# ---------------------------------------------------------------------------
+
+async def run_cmd(args):
+    """Run a subprocess, returning (returncode, stdout, stderr) as stripped strings."""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    return proc.returncode, stdout.decode().strip(), stderr.decode().strip()
+
+def _last_line(text):
+    lines = [l for l in text.splitlines() if l.strip()]
+    return lines[-1] if lines else ""
+
+async def btconnect_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_allowed(update): return
+    if not BT_DEVICE_MAC:
+        await update.message.reply_text("⚠️ BT_DEVICE_MAC is not set in .env.")
+        return
+    await update.message.reply_text("🔵 Connecting Bluetooth...")
+    rc, out, err = await run_cmd(["bluetoothctl", "connect", BT_DEVICE_MAC])
+    msg = _last_line(out) or _last_line(err) or "(no output)"
+    await update.message.reply_text(("✅ " if rc == 0 else "❌ ") + msg)
+
+async def btdisconnect_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_allowed(update): return
+    if not BT_DEVICE_MAC:
+        await update.message.reply_text("⚠️ BT_DEVICE_MAC is not set in .env.")
+        return
+    await update.message.reply_text("🔵 Disconnecting Bluetooth...")
+    rc, out, err = await run_cmd(["bluetoothctl", "disconnect", BT_DEVICE_MAC])
+    msg = _last_line(out) or _last_line(err) or "(no output)"
+    await update.message.reply_text(("✅ " if rc == 0 else "❌ ") + msg)
+
+async def btreconnect_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_allowed(update): return
+    if not BT_DEVICE_MAC:
+        await update.message.reply_text("⚠️ BT_DEVICE_MAC is not set in .env.")
+        return
+    # The "kick": disconnect, pause, then reconnect — for the stuck "active but silent" state.
+    await update.message.reply_text("🔄 Reconnecting Bluetooth (disconnect ➜ connect)...")
+    _, out_d, err_d = await run_cmd(["bluetoothctl", "disconnect", BT_DEVICE_MAC])
+    await asyncio.sleep(2)
+    _, out_c, err_c = await run_cmd(["bluetoothctl", "connect", BT_DEVICE_MAC])
+    down = _last_line(out_d) or _last_line(err_d) or "(no output)"
+    up = _last_line(out_c) or _last_line(err_c) or "(no output)"
+    await update.message.reply_text(f"⬇️ {down}\n⬆️ {up}")
+
+async def btstatus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_allowed(update): return
+    if not BT_DEVICE_MAC:
+        await update.message.reply_text("⚠️ BT_DEVICE_MAC is not set in .env.")
+        return
+    rc, out, err = await run_cmd(["bluetoothctl", "info", BT_DEVICE_MAC])
+    if not out:
+        await update.message.reply_text(f"❌ {err or 'Could not get device info.'}")
+        return
+    connected = "unknown"
+    for line in out.splitlines():
+        if line.strip().startswith("Connected:"):
+            connected = line.strip().split(":", 1)[1].strip()
+            break
+    icon = "🟢" if connected == "yes" else "🔴"
+    await update.message.reply_text(f"{icon} Connected: {connected}\n\n```\n{out}\n```", parse_mode="Markdown")
+
+# ---------------------------------------------------------------------------
+# SSH keepalive supervisor — holds a real login session open so BT/pipewire
+# stays alive (lingering isn't enough; a session is required).
+# ---------------------------------------------------------------------------
+
+async def ssh_keepalive_supervisor():
+    global ssh_keepalive_proc
+    backoff = 5
+    while True:
+        try:
+            target = resolved_ssh_target()
+            ssh_cmd = [
+                "ssh", "-N",
+                "-o", "BatchMode=yes",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "StrictHostKeyChecking=accept-new",
+            ]
+            # Explicit key: pin it and disable default key discovery so only this
+            # identity is offered.
+            if SSH_KEEPALIVE_KEY:
+                ssh_cmd += ["-o", "IdentitiesOnly=yes", "-i", os.path.expanduser(SSH_KEEPALIVE_KEY)]
+            ssh_cmd.append(target)
+            ssh_keepalive_proc = await asyncio.create_subprocess_exec(
+                *ssh_cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            logging.warning(f"SSH keepalive started (pid {ssh_keepalive_proc.pid}) -> {SSH_KEEPALIVE_TARGET}")
+            await ssh_keepalive_proc.wait()
+            logging.warning("SSH keepalive session ended; will reconnect shortly...")
+        except asyncio.CancelledError:
+            if ssh_keepalive_proc and ssh_keepalive_proc.returncode is None:
+                ssh_keepalive_proc.terminate()
+            raise
+        except Exception as e:
+            logging.warning(f"SSH keepalive error: {e}")
+        ssh_keepalive_proc = None
+        await asyncio.sleep(backoff)
+
+async def sshstatus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_allowed(update): return
+    if not SSH_KEEPALIVE_ENABLED:
+        await update.message.reply_text("🔌 SSH keepalive is disabled (SSH_KEEPALIVE_ENABLED=0).")
+        return
+    if ssh_keepalive_proc and ssh_keepalive_proc.returncode is None:
+        await update.message.reply_text(
+            f"🟢 SSH keepalive running (pid {ssh_keepalive_proc.pid}) → {resolved_ssh_target()}"
+        )
+    else:
+        await update.message.reply_text(
+            f"🔴 SSH keepalive not connected → {resolved_ssh_target()} (supervisor will retry)."
+        )
+
+async def sshrestart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_allowed(update): return
+    if not SSH_KEEPALIVE_ENABLED:
+        await update.message.reply_text("🔌 SSH keepalive is disabled (SSH_KEEPALIVE_ENABLED=0).")
+        return
+    if ssh_keepalive_proc and ssh_keepalive_proc.returncode is None:
+        ssh_keepalive_proc.terminate()
+        await update.message.reply_text("🔄 Restarting SSH keepalive session...")
+    else:
+        await update.message.reply_text("♻️ No active session; supervisor will (re)connect shortly.")
+
+# ---------------------------------------------------------------------------
+# Playback state persistence + startup restore
+# ---------------------------------------------------------------------------
+
+async def playback_state_poller():
+    """Periodically snapshot mpv's current file/position/pause for reboot-resume."""
+    while True:
+        try:
+            await asyncio.sleep(5)
+            if not os.path.exists(MPV_SOCKET):
+                continue
+            ok_path, path_resp = await send_mpv_command(["get_property", "path"])
+            ok_pos, pos_resp = await send_mpv_command(["get_property", "time-pos"])
+            ok_pause, pause_resp = await send_mpv_command(["get_property", "pause"])
+            if not (ok_path and ok_pos):
+                continue
+            path = json.loads(path_resp).get("data")
+            pos = json.loads(pos_resp).get("data")
+            paused = json.loads(pause_resp).get("data", False) if ok_pause else False
+            if path and pos is not None:
+                save_playback_state(path, pos, paused)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            continue
+
+async def on_startup(application):
+    # Restore the last track (paused, cued at last position) after a reboot.
+    state = load_playback_state()
+    if state and os.path.exists(state["file"]) and not os.path.exists(MPV_SOCKET):
+        try:
+            await _load_into_mpv(state["file"], start_pos=state.get("pos", 0), paused=True)
+            logging.warning(f"Restored playback (paused): {state['file']} @ {state.get('pos', 0)}s")
+        except Exception as e:
+            logging.warning(f"Could not restore playback: {e}")
+
+    # Start background supervisors on the bot's event loop.
+    application.create_task(playback_state_poller())
+    if SSH_KEEPALIVE_ENABLED:
+        global ssh_keepalive_task
+        ssh_keepalive_task = application.create_task(ssh_keepalive_supervisor())
 
 if __name__ == '__main__':
     if not TOKEN:
         print("Error: TELEGRAM_TOKEN env var not set.")
         exit(1)
 
-    application = ApplicationBuilder().token(TOKEN).build()
+    application = ApplicationBuilder().token(TOKEN).post_init(on_startup).build()
 
     application.add_handler(CommandHandler('start', start))
     application.add_handler(CommandHandler('help', help_command))
@@ -343,7 +731,14 @@ if __name__ == '__main__':
     application.add_handler(CommandHandler('volup', volup_command))
     application.add_handler(CommandHandler('voldown', voldown_command))
     application.add_handler(CommandHandler('list', list_command))
+    application.add_handler(CommandHandler('mode', mode_command))
     application.add_handler(CommandHandler('update', update_command))
+    application.add_handler(CommandHandler('btconnect', btconnect_command))
+    application.add_handler(CommandHandler('btdisconnect', btdisconnect_command))
+    application.add_handler(CommandHandler('btreconnect', btreconnect_command))
+    application.add_handler(CommandHandler('btstatus', btstatus_command))
+    application.add_handler(CommandHandler('sshstatus', sshstatus_command))
+    application.add_handler(CommandHandler('sshrestart', sshrestart_command))
     application.add_handler(CallbackQueryHandler(button_click))
     application.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_url))
 

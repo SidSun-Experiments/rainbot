@@ -49,8 +49,47 @@ You can start the bot by running the `start.sh` script:
 ```
 
 ### Bluetooth Audio Streaming
-I use the bot to stream audio over bluetooth and since the BT connection in Linux is set up at user level, once there are no user sessions remaining, the BT connection is lost and/or pipewire audio server is terminated. 
-To workaround this, I have a SSH session from root to my user running all the time in a tmux session. 
+I use the bot to stream audio over bluetooth. On Linux, BT audio (pipewire A2DP) is tied to a
+**login session** — once no user session remains, the connection is lost and/or the pipewire audio
+server is terminated. Note that `loginctl enable-linger` is **not** enough here: lingering keeps the
+user manager running but does not provide a real login session, which is what BT needs.
+
+**Keepalive (built into the bot).** Instead of a manual `tmux` SSH session, the bot now supervises a
+persistent `ssh -N` login session that keeps a real session alive. Configure it via
+`SSH_KEEPALIVE_TARGET` (default `localhost`, i.e. a self-loop) and `SSH_KEEPALIVE_ENABLED` in `.env`.
+
+**Which user / which key?** By default the bot doesn't hardcode either — it relies on `ssh`'s
+defaults, which resolve to **the user the bot process runs as** (your `sids` user service) and that
+user's `~/.ssh/` keys (`BatchMode=yes`, so key-only, no password prompt). That's exactly what you
+want for the self-loop: the session must belong to the user whose pipewire/BT you're keeping alive.
+To be explicit instead of relying on the runtime context, set `SSH_KEEPALIVE_USER` (prepended as
+`user@`) and/or `SSH_KEEPALIVE_KEY` (passed as `-i <path>` with `IdentitiesOnly=yes`). You can also
+put a `Host` block in `~/.ssh/config`.
+
+Prerequisite: the target must accept **passwordless key auth**. One-time setup for the default
+self-loop:
+```bash
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519   # if you don't already have a key
+cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
+ssh -o BatchMode=yes localhost true                # should succeed without a prompt
+```
+Control it from Telegram with `/sshstatus` and `/sshrestart`. If you prefer to fully decouple it from
+the bot, a standalone `autossh` systemd **user** unit running the same `ssh -N <target>` works too.
+
+**Reconnecting.** BT sometimes ends up "active but silent" — use `/btreconnect` (disconnect ➜ connect
+kick), or `/btconnect` / `/btdisconnect` / `/btstatus`, after setting `BT_DEVICE_MAC` in `.env`.
+
+### Download Modes
+Sending a link no longer force-transcodes to MP3 (slow). Choose a mode at runtime with `/mode`:
+- **audio** (default) — grabs YouTube's native audio-only stream, no ffmpeg, fastest.
+- **remux** — stream-copies audio into a single `.m4a` container (no re-encode).
+- **video** — downloads the full video (mpv plays it; bandwidth-heavy).
+
+The selection is persisted, so it survives restarts. `mpv` plays all resulting formats.
+
+### Resume After Reboot
+The now-playing track and position are persisted, so after a reboot the bot re-cues the last track
+(paused) on startup, and `/play` resumes it.
 
 ### Running as a Systemd Service
 To ensure Rainbot runs in the background and starts on boot:
@@ -71,10 +110,13 @@ To ensure Rainbot runs in the background and starts on boot:
 Once the bot is running, interact with it on Telegram using the following commands:
 
 - **Send a YouTube URL**: The bot will download the audio and play it automatically.
-- `/play` - Resume playback
+- `/play` - Resume playback (restores the last track after a reboot).
 - `/pause` - Pause playback
 - `/volup [amount]` - Increase volume (default: 10)
 - `/voldown [amount]` - Decrease volume (default: 10)
 - `/list` - List up to 20 recently downloaded files with inline buttons to play them.
+- `/mode [audio|remux|video]` - Show or set the download mode (persisted).
 - `/update` - Update `yt-dlp` to the latest release seamlessly.
+- `/btconnect` / `/btdisconnect` / `/btreconnect` / `/btstatus` - Bluetooth control (`/btreconnect` kicks a stuck connection).
+- `/sshstatus` / `/sshrestart` - Inspect/restart the SSH keepalive session.
 - `/help` - Show the help message.
