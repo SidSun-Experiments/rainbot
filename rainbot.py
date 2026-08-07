@@ -7,6 +7,7 @@ import subprocess
 import re
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters
+from telegram.error import NetworkError, TimedOut, BadRequest
 
 # Configuration
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -701,6 +702,19 @@ async def playback_state_poller():
         except Exception:
             continue
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Global error handler. Transient network hiccups talking to the Telegram API are
+    expected during long-running polling, so log them concisely; surface anything else
+    with a full traceback. (Without this, PTB logs 'No error handlers are registered'
+    plus a full traceback for every blip.)"""
+    err = context.error
+    # NetworkError/TimedOut are transient; BadRequest subclasses NetworkError but is a
+    # real malformed-request error, so don't silence it.
+    if isinstance(err, (TimedOut, NetworkError)) and not isinstance(err, BadRequest):
+        logging.warning(f"Transient network error: {err.__class__.__name__}: {err}")
+        return
+    logging.error("Unhandled exception while processing update", exc_info=err)
+
 async def on_startup(application):
     # Restore the last track (paused, cued at last position) after a reboot.
     state = load_playback_state()
@@ -741,6 +755,7 @@ if __name__ == '__main__':
     application.add_handler(CommandHandler('sshrestart', sshrestart_command))
     application.add_handler(CallbackQueryHandler(button_click))
     application.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_url))
+    application.add_error_handler(error_handler)
 
     print("Bot started...")
     application.run_polling()
