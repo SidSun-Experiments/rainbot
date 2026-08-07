@@ -681,10 +681,13 @@ async def sshrestart_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # ---------------------------------------------------------------------------
 
 async def playback_state_poller():
-    """Periodically snapshot mpv's current file/position/pause for reboot-resume."""
+    """Periodically snapshot mpv's current file/position/pause for reboot-resume.
+    Only writes when the snapshot actually changes, so a paused/idle player
+    doesn't keep rewriting the file."""
+    last_snapshot = None
     while True:
         try:
-            await asyncio.sleep(5)
+            await asyncio.sleep(15)
             if not os.path.exists(MPV_SOCKET):
                 continue
             ok_path, path_resp = await send_mpv_command(["get_property", "path"])
@@ -696,7 +699,10 @@ async def playback_state_poller():
             pos = json.loads(pos_resp).get("data")
             paused = json.loads(pause_resp).get("data", False) if ok_pause else False
             if path and pos is not None:
-                save_playback_state(path, pos, paused)
+                snapshot = (path, int(pos), bool(paused))
+                if snapshot != last_snapshot:
+                    save_playback_state(path, pos, paused)
+                    last_snapshot = snapshot
         except asyncio.CancelledError:
             raise
         except Exception:
