@@ -144,6 +144,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text="🌧️ Rainbot Online!\n\nSend me a YouTube link to play audio.\nUse /help to see controls.\nUse /list to see your library."
     )
 
+# Published to Telegram's command menu on startup. Keep in sync with the /help text below.
+BOT_COMMANDS = [
+    ("play", "Resume playback (restores last track after a reboot)"),
+    ("pause", "Pause playback"),
+    ("volup", "Increase volume (default 10)"),
+    ("voldown", "Decrease volume (default 10)"),
+    ("list", "List downloaded files to play"),
+    ("mode", "Show/set download mode (audio|remux|video)"),
+    ("update", "Update yt-dlp to latest version"),
+    ("btconnect", "Connect the BT device"),
+    ("btdisconnect", "Disconnect the BT device"),
+    ("btreconnect", "Kick a stuck BT connection"),
+    ("btstatus", "Show BT connection status"),
+    ("sshstatus", "Show SSH keepalive session status"),
+    ("sshrestart", "Restart the SSH keepalive session"),
+    ("airplaystatus", "Show AirPlay receiver status"),
+    ("help", "Show the help message"),
+]
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_allowed(update): return
     help_text = """
@@ -849,6 +868,12 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logging.error("Unhandled exception while processing update", exc_info=err)
 
 async def on_startup(application):
+    # Publish the command list so Telegram's "/" menu matches /help.
+    try:
+        await application.bot.set_my_commands(BOT_COMMANDS)
+    except Exception as e:
+        logging.warning(f"Could not publish bot commands: {e}")
+
     # Restore the last track (paused, cued at last position) after a reboot.
     state = load_playback_state()
     if state and os.path.exists(state["file"]) and not os.path.exists(MPV_SOCKET):
