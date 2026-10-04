@@ -5,6 +5,7 @@ import asyncio
 import json
 import subprocess
 import re
+import time
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters
 from telegram.error import NetworkError, TimedOut, BadRequest
@@ -37,6 +38,18 @@ SSH_KEEPALIVE_ENABLED = os.environ.get("SSH_KEEPALIVE_ENABLED", "1").strip().low
 # the bot runs as or on ssh's default key discovery. Empty => use ssh defaults.
 SSH_KEEPALIVE_USER = os.environ.get("SSH_KEEPALIVE_USER", "")
 SSH_KEEPALIVE_KEY = os.environ.get("SSH_KEEPALIVE_KEY", "")
+
+# AirPlay receiver (shairport-sync). Runs only while the bot's own playback is
+# paused/stopped, so the two sources never fight over the speaker.
+AIRPLAY_ENABLED = os.environ.get("AIRPLAY_ENABLED", "1").strip().lower() not in ("0", "false", "no", "")
+AIRPLAY_NAME = os.environ.get("AIRPLAY_NAME", "Rainbot")
+# shairport-sync audio backend: pa | pw | alsa (see `shairport-sync -V` for what your build has)
+AIRPLAY_OUTPUT = os.environ.get("AIRPLAY_OUTPUT", "pa")
+SHAIRPORT_PATH = os.environ.get("SHAIRPORT_PATH", "shairport-sync")
+AIRPLAY_POLL_INTERVAL = 2
+# After the bot takes the speaker, don't re-enable the receiver for this long
+# (covers the gap before mpv actually reports "playing").
+AIRPLAY_HOLD_SECONDS = 5
 
 # Setup logging
 logging.basicConfig(
@@ -101,6 +114,14 @@ current_mode = load_mode()
 ssh_keepalive_proc = None
 ssh_keepalive_task = None
 
+# Handle to the supervised shairport-sync child process
+airplay_proc = None
+airplay_task = None
+airplay_lock = None
+airplay_started_at = 0
+airplay_hold_until = 0
+airplay_error = None
+
 async def check_allowed(update: Update):
     if not ALLOWED_USER_IDS:
         return True # Allow all if not configured
@@ -146,6 +167,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 /sshstatus - Show SSH keepalive session status
 /sshrestart - Restart the SSH keepalive session
 
+📡 **AirPlay**
+/airplaystatus - Show AirPlay receiver status (on only while the bot is paused)
+
 /help - Show this help message
 
 Send a **YouTube URL** to download and play.
@@ -181,6 +205,7 @@ def get_player_keyboard():
 
 async def play_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_allowed(update): return
+    await release_speaker()
     success, msg = await send_mpv_command(["set_property", "pause", False])
     if success:
         await update.message.reply_text("▶️ Resumed.", reply_markup=get_player_keyboard())
@@ -241,6 +266,8 @@ async def voldown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _load_into_mpv(filename, start_pos=0, paused=False):
     """Load a file into mpv (reusing a running instance or spawning one) and persist state."""
+    if not paused:
+        await release_speaker()
     # Try to reuse a running mpv instance via IPC first
     ipc_success, _ = await send_mpv_command(["loadfile", filename, "replace"])
 
@@ -508,6 +535,8 @@ async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 pause_data = json.loads(pause_resp)
                 is_paused = pause_data.get("data", False)
+                if is_paused:
+                    await release_speaker()
                 await send_mpv_command(["set_property", "pause", not is_paused])
                 state = "▶️ Resumed" if is_paused else "⏸️ Paused"
                 await query.answer(state)
@@ -677,6 +706,104 @@ async def sshrestart_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text("♻️ No active session; supervisor will (re)connect shortly.")
 
 # ---------------------------------------------------------------------------
+# AirPlay receiver — supervises shairport-sync, which is running only while
+# the bot's own music is paused or stopped. Killing the process is the "off"
+# switch: it drops any active session and withdraws the mDNS advertisement.
+# ---------------------------------------------------------------------------
+
+def airplay_running():
+    return airplay_proc is not None and airplay_proc.returncode is None
+
+async def is_bot_playing():
+    """True only if mpv is up and unpaused."""
+    ok, resp = await send_mpv_command(["get_property", "pause"])
+    if not ok:
+        return False
+    try:
+        return json.loads(resp).get("data") is False
+    except ValueError:
+        return False
+
+async def start_airplay():
+    global airplay_proc, airplay_started_at
+    async with airplay_lock:
+        if airplay_running():
+            return
+        airplay_proc = await asyncio.create_subprocess_exec(
+            SHAIRPORT_PATH, "-a", AIRPLAY_NAME, "-o", AIRPLAY_OUTPUT,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        airplay_started_at = time.monotonic()
+        logging.warning(f"AirPlay receiver started (pid {airplay_proc.pid}) as '{AIRPLAY_NAME}'")
+
+async def stop_airplay():
+    global airplay_proc
+    if airplay_lock is None or airplay_proc is None:
+        return
+    async with airplay_lock:
+        proc, airplay_proc = airplay_proc, None
+        if proc is None or proc.returncode is not None:
+            return
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+        logging.warning("AirPlay receiver stopped")
+
+async def release_speaker():
+    """Called right before the bot starts making sound: stop the receiver now
+    rather than waiting for the supervisor's next poll."""
+    global airplay_hold_until
+    airplay_hold_until = time.monotonic() + AIRPLAY_HOLD_SECONDS
+    await stop_airplay()
+
+async def airplay_supervisor():
+    global airplay_proc, airplay_error
+    backoff = 0
+    while True:
+        try:
+            if await is_bot_playing():
+                await stop_airplay()
+            elif airplay_running():
+                if time.monotonic() - airplay_started_at > 10:
+                    backoff = 0
+            elif time.monotonic() >= airplay_hold_until:
+                if airplay_proc is not None:
+                    # It exited on its own; back off if it keeps dying right after launch.
+                    rc, airplay_proc = airplay_proc.returncode, None
+                    if time.monotonic() - airplay_started_at < 10:
+                        backoff = min(backoff * 2 or 5, 60)
+                        airplay_error = f"shairport-sync exited with code {rc}"
+                        logging.warning(f"AirPlay receiver: {airplay_error}; retrying in {backoff}s")
+                        await asyncio.sleep(backoff)
+                        continue
+                await start_airplay()
+                airplay_error = None
+        except FileNotFoundError:
+            airplay_error = f"'{SHAIRPORT_PATH}' not found — install shairport-sync"
+            logging.warning(f"AirPlay receiver disabled: {airplay_error}")
+            return
+        except Exception as e:
+            logging.warning(f"AirPlay supervisor error: {e}")
+        await asyncio.sleep(AIRPLAY_POLL_INTERVAL)
+
+async def airplaystatus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_allowed(update): return
+    if not AIRPLAY_ENABLED:
+        await update.message.reply_text("🔌 AirPlay receiver is disabled (AIRPLAY_ENABLED=0).")
+    elif airplay_running():
+        await update.message.reply_text(f"🟢 AirPlay receiver '{AIRPLAY_NAME}' running (pid {airplay_proc.pid}).")
+    elif await is_bot_playing():
+        await update.message.reply_text("⏸️ AirPlay receiver off while the bot is playing. /pause to enable it.")
+    elif airplay_error:
+        await update.message.reply_text(f"🔴 AirPlay receiver not running: {airplay_error}")
+    else:
+        await update.message.reply_text("🔴 AirPlay receiver not running (supervisor will start it shortly).")
+
+# ---------------------------------------------------------------------------
 # Playback state persistence + startup restore
 # ---------------------------------------------------------------------------
 
@@ -736,13 +863,23 @@ async def on_startup(application):
     if SSH_KEEPALIVE_ENABLED:
         global ssh_keepalive_task
         ssh_keepalive_task = application.create_task(ssh_keepalive_supervisor())
+    if AIRPLAY_ENABLED:
+        global airplay_task, airplay_lock
+        airplay_lock = asyncio.Lock()
+        airplay_task = application.create_task(airplay_supervisor())
+
+async def on_shutdown(application):
+    # Don't leave the receiver advertising after the bot is gone.
+    if airplay_task:
+        airplay_task.cancel()
+    await stop_airplay()
 
 if __name__ == '__main__':
     if not TOKEN:
         print("Error: TELEGRAM_TOKEN env var not set.")
         exit(1)
 
-    application = ApplicationBuilder().token(TOKEN).post_init(on_startup).build()
+    application = ApplicationBuilder().token(TOKEN).post_init(on_startup).post_shutdown(on_shutdown).build()
 
     application.add_handler(CommandHandler('start', start))
     application.add_handler(CommandHandler('help', help_command))
@@ -759,6 +896,7 @@ if __name__ == '__main__':
     application.add_handler(CommandHandler('btstatus', btstatus_command))
     application.add_handler(CommandHandler('sshstatus', sshstatus_command))
     application.add_handler(CommandHandler('sshrestart', sshrestart_command))
+    application.add_handler(CommandHandler('airplaystatus', airplaystatus_command))
     application.add_handler(CallbackQueryHandler(button_click))
     application.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_url))
     application.add_error_handler(error_handler)

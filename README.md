@@ -9,6 +9,7 @@ Rainbot is a personalized Telegram Bot designed to download and stream audio fro
 - **Library Management**: List your recently downloaded files and play them directly by clicking inline buttons.
 - **Access Control**: Restrict bot usage to specific Telegram user IDs to keep it private.
 - **Auto-Update**: Built-in command to keep `yt-dlp` updated to the latest version.
+- **AirPlay Receiver**: Shows up as an AirPlay speaker for Apple devices whenever the bot's own music is paused.
 - **Systemd Integration**: Comes with a systemd service file for running as a background daemon.
 
 ## Prerequisites
@@ -17,6 +18,7 @@ Rainbot is a personalized Telegram Bot designed to download and stream audio fro
 - `mpv` installed on the host machine.
 - `yt-dlp` installed or placed in the expected directory.
 - `curl` (for updating yt-dlp).
+- `shairport-sync` and `avahi-daemon` (optional, for the AirPlay receiver).
 
 ## Installation
 
@@ -91,6 +93,25 @@ The selection is persisted, so it survives restarts. `mpv` plays all resulting f
 The now-playing track and position are persisted, so after a reboot the bot re-cues the last track
 (paused) on startup, and `/play` resumes it.
 
+### AirPlay Receiver
+The bot supervises [`shairport-sync`](https://github.com/mikebrady/shairport-sync) so Apple devices
+can play to the same speaker. The receiver is **only on while the bot's own music is paused or
+stopped**: starting playback (`/play`, a new link, a `/list` pick) stops it and drops any AirPlay
+session; `/pause` brings it back within a couple of seconds. Check it with `/airplaystatus`.
+
+Host setup:
+```bash
+sudo apt install shairport-sync avahi-daemon
+# The package enables a system-wide service; turn it off so the bot's own
+# instance (running in your user's pipewire session) owns the name and port.
+sudo systemctl disable --now shairport-sync
+shairport-sync -V   # lists the compiled-in audio backends
+```
+Set `AIRPLAY_OUTPUT` in `.env` to a backend your build has (`pa`, `pw` or `alsa`), and optionally
+`AIRPLAY_NAME`. Set `AIRPLAY_ENABLED=0` to turn the feature off. Distro packages are usually
+classic AirPlay (v1) builds, which is enough for audio from an iPhone or Mac; AirPlay 2 needs a
+build configured `--with-airplay-2` plus the `nqptp` daemon.
+
 ### Running as a Systemd Service
 To ensure Rainbot runs in the background and starts on boot:
 1. Update paths in `rainbot.service`.
@@ -119,4 +140,5 @@ Once the bot is running, interact with it on Telegram using the following comman
 - `/update` - Update `yt-dlp` to the latest release seamlessly.
 - `/btconnect` / `/btdisconnect` / `/btreconnect` / `/btstatus` - Bluetooth control (`/btreconnect` kicks a stuck connection).
 - `/sshstatus` / `/sshrestart` - Inspect/restart the SSH keepalive session.
+- `/airplaystatus` - Show whether the AirPlay receiver is running.
 - `/help` - Show the help message.
