@@ -18,6 +18,9 @@ Rainbot is a personalized Telegram Bot designed to download and stream audio fro
 - `mpv` installed on the host machine.
 - `yt-dlp` installed or placed in the expected directory.
 - `curl` (for updating yt-dlp).
+- `ffmpeg` (only for the `remux` download mode).
+- PipeWire + WirePlumber for audio output; `bluetoothctl` (BlueZ) for the `/bt*` commands.
+- OpenSSH client and server (for the SSH keepalive).
 - `shairport-sync` and `avahi-daemon` (optional, for the AirPlay receiver).
 
 ## Installation
@@ -107,8 +110,13 @@ sudo apt install shairport-sync avahi-daemon
 sudo systemctl disable --now shairport-sync
 shairport-sync -V   # lists the compiled-in audio backends
 ```
-Set `AIRPLAY_OUTPUT` in `.env` to a backend your build has (`pa`, `pw` or `alsa`), and optionally
-`AIRPLAY_NAME`. Set `AIRPLAY_ENABLED=0` to turn the feature off. Distro packages are usually
+`.env` settings:
+- `AIRPLAY_ENABLED` — `1` (default) or `0` to turn the feature off.
+- `AIRPLAY_NAME` — name shown in the AirPlay picker (default `Rainbot`).
+- `AIRPLAY_OUTPUT` — a backend your build has: `pa` (default), `pw` or `alsa`.
+- `SHAIRPORT_PATH` — path to the binary (default `shairport-sync`).
+
+Distro packages are usually
 classic AirPlay (v1) builds, which is enough for audio from an iPhone or Mac; AirPlay 2 needs a
 build configured `--with-airplay-2` plus the `nqptp` daemon.
 
