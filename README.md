@@ -107,9 +107,11 @@ Host setup:
 ```bash
 sudo apt install avahi-daemon
 docker pull mikebrady/shairport-sync:latest
-# If the distro shairport-sync package is installed, keep its service off:
-sudo systemctl disable --now shairport-sync
 ```
+The host's `shairport-sync` package is not needed; if it is installed, remove it
+(`sudo apt remove shairport-sync`) so its service doesn't compete. `avahi-daemon` must stay: the
+container advertises itself through the host's avahi.
+
 The bot's user must be able to run `docker` without sudo. The container (`rainbot-airplay`) uses
 host networking, the user's PipeWire socket and the host's avahi over D-Bus, and runs with
 `apparmor=unconfined` because Docker's default profile blocks D-Bus.
