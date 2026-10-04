@@ -39,13 +39,15 @@ SSH_KEEPALIVE_ENABLED = os.environ.get("SSH_KEEPALIVE_ENABLED", "1").strip().low
 SSH_KEEPALIVE_USER = os.environ.get("SSH_KEEPALIVE_USER", "")
 SSH_KEEPALIVE_KEY = os.environ.get("SSH_KEEPALIVE_KEY", "")
 
-# AirPlay receiver (shairport-sync). Runs only while the bot's own playback is
-# paused/stopped, so the two sources never fight over the speaker.
+# AirPlay 2 receiver (shairport-sync, run from its official Docker image). Runs only
+# while the bot's own playback is paused/stopped, so the two sources never fight
+# over the speaker.
 AIRPLAY_ENABLED = os.environ.get("AIRPLAY_ENABLED", "1").strip().lower() not in ("0", "false", "no", "")
 AIRPLAY_NAME = os.environ.get("AIRPLAY_NAME", "Rainbot")
-# shairport-sync audio backend: pa | pw | alsa (see `shairport-sync -V` for what your build has)
-AIRPLAY_OUTPUT = os.environ.get("AIRPLAY_OUTPUT", "pa")
-SHAIRPORT_PATH = os.environ.get("SHAIRPORT_PATH", "shairport-sync")
+# shairport-sync audio backend inside the container: pipewire | pulseaudio | alsa
+AIRPLAY_OUTPUT = os.environ.get("AIRPLAY_OUTPUT", "pipewire")
+AIRPLAY_IMAGE = os.environ.get("AIRPLAY_IMAGE", "mikebrady/shairport-sync:latest")
+AIRPLAY_CONTAINER = "rainbot-airplay"
 AIRPLAY_POLL_INTERVAL = 2
 # After the bot takes the speaker, don't re-enable the receiver for this long
 # (covers the gap before mpv actually reports "playing").
@@ -114,7 +116,7 @@ current_mode = load_mode()
 ssh_keepalive_proc = None
 ssh_keepalive_task = None
 
-# Handle to the supervised shairport-sync child process
+# Handle to the supervised `docker run` client for the shairport-sync container
 airplay_proc = None
 airplay_task = None
 airplay_lock = None
@@ -160,6 +162,7 @@ BOT_COMMANDS = [
     ("sshstatus", "Show SSH keepalive session status"),
     ("sshrestart", "Restart the SSH keepalive session"),
     ("airplaystatus", "Show AirPlay receiver status"),
+    ("airplayupdate", "Pull the latest AirPlay receiver image"),
     ("help", "Show the help message"),
 ]
 
@@ -188,6 +191,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 📡 **AirPlay**
 /airplaystatus - Show AirPlay receiver status (on only while the bot is paused)
+/airplayupdate - Pull the latest AirPlay receiver image
 
 /help - Show this help message
 
@@ -725,9 +729,10 @@ async def sshrestart_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text("♻️ No active session; supervisor will (re)connect shortly.")
 
 # ---------------------------------------------------------------------------
-# AirPlay receiver — supervises shairport-sync, which is running only while
-# the bot's own music is paused or stopped. Killing the process is the "off"
-# switch: it drops any active session and withdraws the mDNS advertisement.
+# AirPlay receiver — supervises a shairport-sync container, which is running
+# only while the bot's own music is paused or stopped. Removing the container
+# is the "off" switch: it drops any active session and withdraws the mDNS
+# advertisement.
 # ---------------------------------------------------------------------------
 
 def airplay_running():
@@ -743,18 +748,41 @@ async def is_bot_playing():
     except ValueError:
         return False
 
+def airplay_docker_cmd():
+    # The container is only a client of this user's pipewire session and of the
+    # host's avahi (via the system D-Bus), so BT/pipewire stay in the user session.
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return [
+        "docker", "run", "--rm", "--name", AIRPLAY_CONTAINER,
+        "--net", "host", "--cap-add", "SYS_NICE",
+        # Docker's default AppArmor profile blocks D-Bus, which avahi needs.
+        "--security-opt", "apparmor=unconfined",
+        "-e", "ENABLE_AVAHI=0",
+        "-e", "XDG_RUNTIME_DIR=/tmp",
+        "-v", f"{runtime_dir}/pipewire-0:/tmp/pipewire-0",
+        "-v", "/var/run/dbus:/var/run/dbus",
+        "-v", "/var/run/avahi-daemon:/var/run/avahi-daemon",
+        AIRPLAY_IMAGE,
+        "-a", AIRPLAY_NAME, "-o", AIRPLAY_OUTPUT,
+    ]
+
+async def remove_airplay_container():
+    await run_cmd(["docker", "rm", "-f", AIRPLAY_CONTAINER])
+
 async def start_airplay():
     global airplay_proc, airplay_started_at
     async with airplay_lock:
         if airplay_running():
             return
+        # Clear a leftover container (e.g. the bot was killed without cleanup).
+        await remove_airplay_container()
         airplay_proc = await asyncio.create_subprocess_exec(
-            SHAIRPORT_PATH, "-a", AIRPLAY_NAME, "-o", AIRPLAY_OUTPUT,
+            *airplay_docker_cmd(),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
         airplay_started_at = time.monotonic()
-        logging.warning(f"AirPlay receiver started (pid {airplay_proc.pid}) as '{AIRPLAY_NAME}'")
+        logging.warning(f"AirPlay receiver started (container {AIRPLAY_CONTAINER}) as '{AIRPLAY_NAME}'")
 
 async def stop_airplay():
     global airplay_proc
@@ -764,7 +792,9 @@ async def stop_airplay():
         proc, airplay_proc = airplay_proc, None
         if proc is None or proc.returncode is not None:
             return
-        proc.terminate()
+        # Force-remove rather than `docker stop`: it is immediate, so the bot's
+        # own playback isn't delayed waiting for a graceful shutdown.
+        await remove_airplay_container()
         try:
             await asyncio.wait_for(proc.wait(), timeout=3)
         except asyncio.TimeoutError:
@@ -795,14 +825,14 @@ async def airplay_supervisor():
                     rc, airplay_proc = airplay_proc.returncode, None
                     if time.monotonic() - airplay_started_at < 10:
                         backoff = min(backoff * 2 or 5, 60)
-                        airplay_error = f"shairport-sync exited with code {rc}"
+                        airplay_error = f"container exited with code {rc} (see `docker logs`/run it by hand)"
                         logging.warning(f"AirPlay receiver: {airplay_error}; retrying in {backoff}s")
                         await asyncio.sleep(backoff)
                         continue
                 await start_airplay()
                 airplay_error = None
         except FileNotFoundError:
-            airplay_error = f"'{SHAIRPORT_PATH}' not found — install shairport-sync"
+            airplay_error = "'docker' not found — install Docker"
             logging.warning(f"AirPlay receiver disabled: {airplay_error}")
             return
         except Exception as e:
@@ -814,13 +844,35 @@ async def airplaystatus_command(update: Update, context: ContextTypes.DEFAULT_TY
     if not AIRPLAY_ENABLED:
         await update.message.reply_text("🔌 AirPlay receiver is disabled (AIRPLAY_ENABLED=0).")
     elif airplay_running():
-        await update.message.reply_text(f"🟢 AirPlay receiver '{AIRPLAY_NAME}' running (pid {airplay_proc.pid}).")
+        await update.message.reply_text(f"🟢 AirPlay receiver '{AIRPLAY_NAME}' running (container {AIRPLAY_CONTAINER}).")
     elif await is_bot_playing():
         await update.message.reply_text("⏸️ AirPlay receiver off while the bot is playing. /pause to enable it.")
     elif airplay_error:
         await update.message.reply_text(f"🔴 AirPlay receiver not running: {airplay_error}")
     else:
         await update.message.reply_text("🔴 AirPlay receiver not running (supervisor will start it shortly).")
+
+async def airplayupdate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_allowed(update): return
+    await update.message.reply_text(f"⏳ Pulling {AIRPLAY_IMAGE}...")
+    try:
+        rc, out, err = await run_cmd(["docker", "pull", AIRPLAY_IMAGE])
+    except FileNotFoundError:
+        await update.message.reply_text("❌ 'docker' not found — install Docker.")
+        return
+    if rc != 0:
+        await update.message.reply_text(f"❌ Pull failed:\n{_last_line(err) or _last_line(out) or 'Unknown error'}")
+        return
+    if "Downloaded newer image" not in out:
+        await update.message.reply_text("✅ AirPlay image is already up-to-date.")
+        return
+    # Recreate the container on the new image; the supervisor starts it again
+    # on its next poll (unless the bot is playing).
+    if airplay_running():
+        await stop_airplay()
+        await update.message.reply_text("✅ AirPlay image updated; receiver restarting.")
+    else:
+        await update.message.reply_text("✅ AirPlay image updated; it will be used the next time the receiver starts.")
 
 # ---------------------------------------------------------------------------
 # Playback state persistence + startup restore
@@ -922,6 +974,7 @@ if __name__ == '__main__':
     application.add_handler(CommandHandler('sshstatus', sshstatus_command))
     application.add_handler(CommandHandler('sshrestart', sshrestart_command))
     application.add_handler(CommandHandler('airplaystatus', airplaystatus_command))
+    application.add_handler(CommandHandler('airplayupdate', airplayupdate_command))
     application.add_handler(CallbackQueryHandler(button_click))
     application.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_url))
     application.add_error_handler(error_handler)

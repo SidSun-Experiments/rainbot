@@ -21,7 +21,7 @@ Rainbot is a personalized Telegram Bot designed to download and stream audio fro
 - `ffmpeg` (only for the `remux` download mode).
 - PipeWire + WirePlumber for audio output; `bluetoothctl` (BlueZ) for the `/bt*` commands.
 - OpenSSH client and server (for the SSH keepalive).
-- `shairport-sync` and `avahi-daemon` (optional, for the AirPlay receiver).
+- Docker and `avahi-daemon` (optional, for the AirPlay receiver).
 
 ## Installation
 
@@ -97,28 +97,28 @@ The now-playing track and position are persisted, so after a reboot the bot re-c
 (paused) on startup, and `/play` resumes it.
 
 ### AirPlay Receiver
-The bot supervises [`shairport-sync`](https://github.com/mikebrady/shairport-sync) so Apple devices
-can play to the same speaker. The receiver is **only on while the bot's own music is paused or
-stopped**: starting playback (`/play`, a new link, a `/list` pick) stops it and drops any AirPlay
-session; `/pause` brings it back within a couple of seconds. Check it with `/airplaystatus`.
+The bot supervises [`shairport-sync`](https://github.com/mikebrady/shairport-sync) (AirPlay 2, run
+from its official Docker image) so Apple devices can play to the same speaker. The receiver is
+**only on while the bot's own music is paused or stopped**: starting playback (`/play`, a new link,
+a `/list` pick) removes the container and drops any AirPlay session; `/pause` brings it back within
+a couple of seconds. Check it with `/airplaystatus`; update the image with `/airplayupdate`.
 
 Host setup:
 ```bash
-sudo apt install shairport-sync avahi-daemon
-# The package enables a system-wide service; turn it off so the bot's own
-# instance (running in your user's pipewire session) owns the name and port.
+sudo apt install avahi-daemon
+docker pull mikebrady/shairport-sync:latest
+# If the distro shairport-sync package is installed, keep its service off:
 sudo systemctl disable --now shairport-sync
-shairport-sync -V   # lists the compiled-in audio backends
 ```
+The bot's user must be able to run `docker` without sudo. The container (`rainbot-airplay`) uses
+host networking, the user's PipeWire socket and the host's avahi over D-Bus, and runs with
+`apparmor=unconfined` because Docker's default profile blocks D-Bus.
+
 `.env` settings:
 - `AIRPLAY_ENABLED` — `1` (default) or `0` to turn the feature off.
 - `AIRPLAY_NAME` — name shown in the AirPlay picker (default `Rainbot`).
-- `AIRPLAY_OUTPUT` — a backend your build has: `pa` (default), `pw` or `alsa`.
-- `SHAIRPORT_PATH` — path to the binary (default `shairport-sync`).
-
-Distro packages are usually
-classic AirPlay (v1) builds, which is enough for audio from an iPhone or Mac; AirPlay 2 needs a
-build configured `--with-airplay-2` plus the `nqptp` daemon.
+- `AIRPLAY_OUTPUT` — audio backend in the container: `pipewire` (default), `pulseaudio` or `alsa`.
+- `AIRPLAY_IMAGE` — Docker image (default `mikebrady/shairport-sync:latest`).
 
 ### Running as a Systemd Service
 To ensure Rainbot runs in the background and starts on boot:
@@ -149,4 +149,5 @@ Once the bot is running, interact with it on Telegram using the following comman
 - `/btconnect` / `/btdisconnect` / `/btreconnect` / `/btstatus` - Bluetooth control (`/btreconnect` kicks a stuck connection).
 - `/sshstatus` / `/sshrestart` - Inspect/restart the SSH keepalive session.
 - `/airplaystatus` - Show whether the AirPlay receiver is running.
+- `/airplayupdate` - Pull the latest AirPlay receiver image (restarts the receiver if it changed).
 - `/help` - Show the help message.
