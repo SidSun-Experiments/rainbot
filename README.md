@@ -19,9 +19,9 @@ Rainbot is a personalized Telegram Bot designed to download and stream audio fro
 - `yt-dlp` installed or placed in the expected directory.
 - `curl` (for updating yt-dlp).
 - `ffmpeg` (only for the `remux` download mode).
-- PipeWire + WirePlumber for audio output; `bluetoothctl` (BlueZ) for the `/bt*` commands.
+- PipeWire + WirePlumber for audio output; `bluetoothctl` (BlueZ) for the optional `/bt*` commands.
 - OpenSSH client and server (for the SSH keepalive).
-- Docker and `avahi-daemon` (optional, for the AirPlay receiver).
+- Rootless Podman and `avahi-daemon` (optional, for the AirPlay receiver).
 
 ## Installation
 
@@ -43,7 +43,7 @@ Rainbot is a personalized Telegram Bot designed to download and stream audio fro
    ```
 
 4. **Adjust paths (if necessary):**
-   The project assumes certain paths like `/home/sids/stacks/rainbot/`. Make sure to update the paths in `rainbot.py`, `start.sh`, and `rainbot.service` according to your actual setup.
+   Paths default automatically to the project directory (`RAINBOT_DIR`) and your `$HOME` directory (`MPV_SOCKET`, `YTDLP_PATH`, `DOWNLOAD_DIR`, `PYTHON_BIN`). Override them in `.env` if needed. `rainbot.service` defaults to `%h/rainbot` (`~/rainbot`); update `WorkingDirectory` and `ExecStart` if you cloned elsewhere.
 
 ## Usage
 
@@ -64,7 +64,7 @@ persistent `ssh -N` login session that keeps a real session alive. Configure it 
 `SSH_KEEPALIVE_TARGET` (default `localhost`, i.e. a self-loop) and `SSH_KEEPALIVE_ENABLED` in `.env`.
 
 **Which user / which key?** By default the bot doesn't hardcode either — it relies on `ssh`'s
-defaults, which resolve to **the user the bot process runs as** (your `sids` user service) and that
+defaults, which resolve to **the user the bot process runs as** (your systemd user service) and that
 user's `~/.ssh/` keys (`BatchMode=yes`, so key-only, no password prompt). That's exactly what you
 want for the self-loop: the session must belong to the user whose pipewire/BT you're keeping alive.
 To be explicit instead of relying on the runtime context, set `SSH_KEEPALIVE_USER` (prepended as
@@ -83,6 +83,7 @@ the bot, a standalone `autossh` systemd **user** unit running the same `ssh -N <
 
 **Reconnecting.** BT sometimes ends up "active but silent" — use `/btreconnect` (disconnect ➜ connect
 kick), or `/btconnect` / `/btdisconnect` / `/btstatus`, after setting `BT_DEVICE_MAC` in `.env`.
+When `BT_DEVICE_MAC` is unset or empty, Bluetooth commands are hidden from Telegram's command menu and `/help`.
 
 ### Download Modes
 Sending a link no longer force-transcodes to MP3 (slow). Choose a mode at runtime with `/mode`:
@@ -98,33 +99,38 @@ The now-playing track and position are persisted, so after a reboot the bot re-c
 
 ### AirPlay Receiver
 The bot supervises [`shairport-sync`](https://github.com/mikebrady/shairport-sync) (AirPlay 2, run
-from its official Docker image) so Apple devices can play to the same speaker. The receiver is
+via **rootless Podman**) so Apple devices can play to the same speaker. The receiver is
 **only on while the bot's own music is paused or stopped**: starting playback (`/play`, a new link,
 a `/list` pick) removes the container and drops any AirPlay session; `/pause` brings it back within
 a couple of seconds. Check it with `/airplaystatus`; update the image with `/airplayupdate`.
 
 Host setup:
 ```bash
-sudo apt install avahi-daemon
-docker pull mikebrady/shairport-sync:latest
+sudo apt install podman avahi-daemon
+podman pull docker.io/mikebrady/shairport-sync:latest
+# AirPlay 2's nqptp binds UDP ports 319 and 320 on --net host; rootless Podman
+# needs unprivileged users allowed to bind ports >= 319:
+echo "net.ipv4.ip_unprivileged_port_start=319" | sudo tee /etc/sysctl.d/99-rainbot-airplay.conf
+sudo sysctl --system
 ```
 The host's `shairport-sync` package is not needed; if it is installed, remove it
 (`sudo apt remove shairport-sync`) so its service doesn't compete. `avahi-daemon` must stay: the
 container advertises itself through the host's avahi.
 
-The bot's user must be able to run `docker` without sudo. The container (`rainbot-airplay`) uses
-host networking, the user's PipeWire socket and the host's avahi over D-Bus, and runs with
-`apparmor=unconfined` because Docker's default profile blocks D-Bus.
+The container (`rainbot-airplay`) runs rootless as the bot's user (`--userns=keep-id --user <uid>:<gid>`
+so it can access the user's PipeWire socket), uses host networking and the host's avahi over
+D-Bus, and passes `apparmor=unconfined` on AppArmor hosts (or `label=disable` on SELinux hosts) so
+the container can reach host D-Bus and runtime sockets.
 
 `.env` settings:
 - `AIRPLAY_ENABLED` — `1` (default) or `0` to turn the feature off.
 - `AIRPLAY_NAME` — name shown in the AirPlay picker (default `Rainbot`).
 - `AIRPLAY_OUTPUT` — audio backend in the container: `pipewire` (default), `pulseaudio` or `alsa`.
-- `AIRPLAY_IMAGE` — Docker image (default `mikebrady/shairport-sync:latest`).
+- `AIRPLAY_IMAGE` — container image with explicit registry (default `docker.io/mikebrady/shairport-sync:latest`).
 
 ### Running as a Systemd Service
 To ensure Rainbot runs in the background and starts on boot:
-1. Update paths in `rainbot.service`.
+1. If you didn't clone into `~/rainbot`, update `WorkingDirectory` and `ExecStart` in `rainbot.service`.
 2. Copy the service file to systemd's user directory:
    ```bash
    cp rainbot.service ~/.config/systemd/user/
@@ -148,7 +154,7 @@ Once the bot is running, interact with it on Telegram using the following comman
 - `/list` - List up to 20 recently downloaded files with inline buttons to play them.
 - `/mode [audio|remux|video]` - Show or set the download mode (persisted).
 - `/update` - Update `yt-dlp` to the latest release seamlessly.
-- `/btconnect` / `/btdisconnect` / `/btreconnect` / `/btstatus` - Bluetooth control (`/btreconnect` kicks a stuck connection).
+- `/btconnect` / `/btdisconnect` / `/btreconnect` / `/btstatus` - Bluetooth control (`/btreconnect` kicks a stuck connection; only advertised when `BT_DEVICE_MAC` is set).
 - `/sshstatus` / `/sshrestart` - Inspect/restart the SSH keepalive session.
 - `/airplaystatus` - Show whether the AirPlay receiver is running.
 - `/airplayupdate` - Pull the latest AirPlay receiver image (restarts the receiver if it changed).

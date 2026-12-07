@@ -13,10 +13,19 @@ from telegram.error import NetworkError, TimedOut, BadRequest
 # Configuration
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
 ALLOWED_USER_IDS = os.environ.get("ALLOWED_USER_IDS", "")
-# Snap mpv can't write to /tmp easily, use home dir
-MPV_SOCKET = "/home/sids/rainbot_mpv_socket"
-YTDLP_PATH = "/home/sids/stacks/rainbot/yt-dlp"
-DOWNLOAD_DIR = "downloads"
+RAINBOT_DIR = os.path.expanduser(
+    os.environ.get("RAINBOT_DIR", "").strip() or os.path.dirname(os.path.abspath(__file__))
+)
+# Snap mpv can't write to /tmp easily, default to home dir
+MPV_SOCKET = os.path.expanduser(
+    os.environ.get("MPV_SOCKET", "").strip() or os.path.join(os.path.expanduser("~"), "rainbot_mpv_socket")
+)
+YTDLP_PATH = os.path.expanduser(
+    os.environ.get("YTDLP_PATH", "").strip() or os.path.join(RAINBOT_DIR, "yt-dlp")
+)
+DOWNLOAD_DIR = os.path.expanduser(
+    os.environ.get("DOWNLOAD_DIR", "").strip() or "downloads"
+)
 
 # Media extensions we recognize in the library (yt-dlp may produce any of these depending on mode)
 MEDIA_EXTS = (".mp3", ".m4a", ".opus", ".webm", ".ogg", ".oga", ".aac", ".flac", ".wav", ".mp4", ".mkv")
@@ -31,7 +40,8 @@ MODE_FILE = os.path.join(DOWNLOAD_DIR, ".mode")
 PLAYBACK_FILE = os.path.join(DOWNLOAD_DIR, ".playback")
 
 # Bluetooth device + SSH keepalive configuration
-BT_DEVICE_MAC = os.environ.get("BT_DEVICE_MAC", "")
+BT_DEVICE_MAC = os.environ.get("BT_DEVICE_MAC", "").strip()
+BT_ENABLED = bool(BT_DEVICE_MAC)
 SSH_KEEPALIVE_TARGET = os.environ.get("SSH_KEEPALIVE_TARGET", "localhost")
 SSH_KEEPALIVE_ENABLED = os.environ.get("SSH_KEEPALIVE_ENABLED", "1").strip().lower() not in ("0", "false", "no", "")
 # Optional explicit user/key so the session doesn't silently depend on which user
@@ -39,14 +49,14 @@ SSH_KEEPALIVE_ENABLED = os.environ.get("SSH_KEEPALIVE_ENABLED", "1").strip().low
 SSH_KEEPALIVE_USER = os.environ.get("SSH_KEEPALIVE_USER", "")
 SSH_KEEPALIVE_KEY = os.environ.get("SSH_KEEPALIVE_KEY", "")
 
-# AirPlay 2 receiver (shairport-sync, run from its official Docker image). Runs only
-# while the bot's own playback is paused/stopped, so the two sources never fight
-# over the speaker.
+# AirPlay 2 receiver (shairport-sync, run via rootless Podman). Runs only while
+# the bot's own playback is paused/stopped, so the two sources never fight over
+# the speaker.
 AIRPLAY_ENABLED = os.environ.get("AIRPLAY_ENABLED", "1").strip().lower() not in ("0", "false", "no", "")
 AIRPLAY_NAME = os.environ.get("AIRPLAY_NAME", "Rainbot")
 # shairport-sync audio backend inside the container: pipewire | pulseaudio | alsa
 AIRPLAY_OUTPUT = os.environ.get("AIRPLAY_OUTPUT", "pipewire")
-AIRPLAY_IMAGE = os.environ.get("AIRPLAY_IMAGE", "mikebrady/shairport-sync:latest")
+AIRPLAY_IMAGE = os.environ.get("AIRPLAY_IMAGE", "").strip() or "docker.io/mikebrady/shairport-sync:latest"
 AIRPLAY_CONTAINER = "rainbot-airplay"
 AIRPLAY_POLL_INTERVAL = 2
 # After the bot takes the speaker, don't re-enable the receiver for this long
@@ -116,7 +126,7 @@ current_mode = load_mode()
 ssh_keepalive_proc = None
 ssh_keepalive_task = None
 
-# Handle to the supervised `docker run` client for the shairport-sync container
+# Handle to the supervised `podman run` client for the shairport-sync container
 airplay_proc = None
 airplay_task = None
 airplay_lock = None
@@ -147,29 +157,36 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 # Published to Telegram's command menu on startup. Keep in sync with the /help text below.
-BOT_COMMANDS = [
-    ("play", "Resume playback (restores last track after a reboot)"),
-    ("pause", "Pause playback"),
-    ("volup", "Increase volume (default 10)"),
-    ("voldown", "Decrease volume (default 10)"),
-    ("list", "List downloaded files to play"),
-    ("mode", "Show/set download mode (audio|remux|video)"),
-    ("update", "Update yt-dlp to latest version"),
-    ("btconnect", "Connect the BT device"),
-    ("btdisconnect", "Disconnect the BT device"),
-    ("btreconnect", "Kick a stuck BT connection"),
-    ("btstatus", "Show BT connection status"),
-    ("sshstatus", "Show SSH keepalive session status"),
-    ("sshrestart", "Restart the SSH keepalive session"),
-    ("airplaystatus", "Show AirPlay receiver status"),
-    ("airplayupdate", "Pull the latest AirPlay receiver image"),
-    ("help", "Show the help message"),
-]
+def get_bot_commands():
+    commands = [
+        ("play", "Resume playback (restores last track after a reboot)"),
+        ("pause", "Pause playback"),
+        ("volup", "Increase volume (default 10)"),
+        ("voldown", "Decrease volume (default 10)"),
+        ("list", "List downloaded files to play"),
+        ("mode", "Show/set download mode (audio|remux|video)"),
+        ("update", "Update yt-dlp to latest version"),
+    ]
+    if BT_ENABLED:
+        commands += [
+            ("btconnect", "Connect the BT device"),
+            ("btdisconnect", "Disconnect the BT device"),
+            ("btreconnect", "Kick a stuck BT connection"),
+            ("btstatus", "Show BT connection status"),
+        ]
+    commands += [
+        ("sshstatus", "Show SSH keepalive session status"),
+        ("sshrestart", "Restart the SSH keepalive session"),
+        ("airplaystatus", "Show AirPlay receiver status"),
+        ("airplayupdate", "Pull the latest AirPlay receiver image"),
+        ("help", "Show the help message"),
+    ]
+    return commands
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_allowed(update): return
-    help_text = """
-🎧 **Rainbot Controls**
+    sections = [
+        """🎧 **Rainbot Controls**
 
 /play - Resume playback (restores last track after a reboot)
 /pause - Pause playback
@@ -177,27 +194,32 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 /voldown [amount] - Decrease volume (default 10)
 /list - List downloaded files to play
 /mode [audio|remux|video] - Show/set download mode
-/update - Update yt-dlp to latest version
-
-🔵 **Bluetooth**
+/update - Update yt-dlp to latest version""",
+    ]
+    if BT_ENABLED:
+        sections.append(
+            """🔵 **Bluetooth**
 /btconnect - Connect the BT device
 /btdisconnect - Disconnect the BT device
 /btreconnect - Kick a stuck connection (disconnect ➜ connect)
-/btstatus - Show BT connection status
-
-🔗 **Keepalive**
+/btstatus - Show BT connection status"""
+        )
+    sections.append(
+        """🔗 **Keepalive**
 /sshstatus - Show SSH keepalive session status
-/sshrestart - Restart the SSH keepalive session
-
-📡 **AirPlay**
+/sshrestart - Restart the SSH keepalive session"""
+    )
+    sections.append(
+        """📡 **AirPlay**
 /airplaystatus - Show AirPlay receiver status (on only while the bot is paused)
-/airplayupdate - Pull the latest AirPlay receiver image
+/airplayupdate - Pull the latest AirPlay receiver image"""
+    )
+    sections.append(
+        """/help - Show this help message
 
-/help - Show this help message
-
-Send a **YouTube URL** to download and play.
-"""
-    await update.message.reply_markdown(help_text)
+Send a **YouTube URL** to download and play."""
+    )
+    await update.message.reply_markdown("\n\n".join(sections))
 
 async def send_mpv_command(command_list):
     """Sends a JSON command to the mpv IPC socket."""
@@ -748,15 +770,26 @@ async def is_bot_playing():
     except ValueError:
         return False
 
-def airplay_docker_cmd():
-    # The container is only a client of this user's pipewire session and of the
-    # host's avahi (via the system D-Bus), so BT/pipewire stay in the user session.
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    return [
-        "docker", "run", "--rm", "--name", AIRPLAY_CONTAINER,
-        "--net", "host", "--cap-add", "SYS_NICE",
-        # Docker's default AppArmor profile blocks D-Bus, which avahi needs.
-        "--security-opt", "apparmor=unconfined",
+def airplay_podman_cmd():
+    # Rootless Podman with --userns=keep-id and --user <uid>:<gid> maps the
+    # invoking host user directly into the container so shairport-sync can
+    # access this user's PipeWire socket as well as host avahi (via system D-Bus).
+    uid, gid = os.getuid(), os.getgid()
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    cmd = [
+        "podman", "run", "--rm", "--name", AIRPLAY_CONTAINER,
+        "--net", "host",
+        "--userns=keep-id",
+        "--user", f"{uid}:{gid}",
+        "--cap-add", "SYS_NICE",
+    ]
+    # AppArmor's container profile blocks host D-Bus (needed for avahi); on SELinux
+    # hosts disable label separation so host runtime sockets are accessible.
+    if os.path.exists("/sys/kernel/security/apparmor"):
+        cmd += ["--security-opt", "apparmor=unconfined"]
+    if os.path.exists("/sys/fs/selinux"):
+        cmd += ["--security-opt", "label=disable"]
+    cmd += [
         "-e", "ENABLE_AVAHI=0",
         "-e", "XDG_RUNTIME_DIR=/tmp",
         "-v", f"{runtime_dir}/pipewire-0:/tmp/pipewire-0",
@@ -765,9 +798,11 @@ def airplay_docker_cmd():
         AIRPLAY_IMAGE,
         "-a", AIRPLAY_NAME, "-o", AIRPLAY_OUTPUT,
     ]
+    return cmd
 
 async def remove_airplay_container():
-    await run_cmd(["docker", "rm", "-f", AIRPLAY_CONTAINER])
+    # -t 0 skips Podman's default 10s SIGTERM grace period for an immediate kill.
+    await run_cmd(["podman", "rm", "-f", "-t", "0", AIRPLAY_CONTAINER])
 
 async def start_airplay():
     global airplay_proc, airplay_started_at
@@ -777,7 +812,7 @@ async def start_airplay():
         # Clear a leftover container (e.g. the bot was killed without cleanup).
         await remove_airplay_container()
         airplay_proc = await asyncio.create_subprocess_exec(
-            *airplay_docker_cmd(),
+            *airplay_podman_cmd(),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -792,8 +827,8 @@ async def stop_airplay():
         proc, airplay_proc = airplay_proc, None
         if proc is None or proc.returncode is not None:
             return
-        # Force-remove rather than `docker stop`: it is immediate, so the bot's
-        # own playback isn't delayed waiting for a graceful shutdown.
+        # Force-remove with -t 0 rather than `podman stop`: it is immediate, so the
+        # bot's own playback isn't delayed waiting for a graceful shutdown.
         await remove_airplay_container()
         try:
             await asyncio.wait_for(proc.wait(), timeout=3)
@@ -825,14 +860,14 @@ async def airplay_supervisor():
                     rc, airplay_proc = airplay_proc.returncode, None
                     if time.monotonic() - airplay_started_at < 10:
                         backoff = min(backoff * 2 or 5, 60)
-                        airplay_error = f"container exited with code {rc} (see `docker logs`/run it by hand)"
+                        airplay_error = f"container exited with code {rc} (see `podman logs`/run it by hand)"
                         logging.warning(f"AirPlay receiver: {airplay_error}; retrying in {backoff}s")
                         await asyncio.sleep(backoff)
                         continue
                 await start_airplay()
                 airplay_error = None
         except FileNotFoundError:
-            airplay_error = "'docker' not found — install Docker"
+            airplay_error = "'podman' not found — install Podman"
             logging.warning(f"AirPlay receiver disabled: {airplay_error}")
             return
         except Exception as e:
@@ -852,18 +887,25 @@ async def airplaystatus_command(update: Update, context: ContextTypes.DEFAULT_TY
     else:
         await update.message.reply_text("🔴 AirPlay receiver not running (supervisor will start it shortly).")
 
+async def get_airplay_image_id():
+    """Return the local image ID for AIRPLAY_IMAGE, or empty string if absent."""
+    rc, out, _ = await run_cmd(["podman", "image", "inspect", "--format", "{{.Id}}", AIRPLAY_IMAGE])
+    return out.strip() if rc == 0 else ""
+
 async def airplayupdate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_allowed(update): return
     await update.message.reply_text(f"⏳ Pulling {AIRPLAY_IMAGE}...")
     try:
-        rc, out, err = await run_cmd(["docker", "pull", AIRPLAY_IMAGE])
+        old_id = await get_airplay_image_id()
+        rc, out, err = await run_cmd(["podman", "pull", AIRPLAY_IMAGE])
     except FileNotFoundError:
-        await update.message.reply_text("❌ 'docker' not found — install Docker.")
+        await update.message.reply_text("❌ 'podman' not found — install Podman.")
         return
     if rc != 0:
         await update.message.reply_text(f"❌ Pull failed:\n{_last_line(err) or _last_line(out) or 'Unknown error'}")
         return
-    if "Downloaded newer image" not in out:
+    new_id = await get_airplay_image_id()
+    if old_id and new_id == old_id:
         await update.message.reply_text("✅ AirPlay image is already up-to-date.")
         return
     # Recreate the container on the new image; the supervisor starts it again
@@ -922,7 +964,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 async def on_startup(application):
     # Publish the command list so Telegram's "/" menu matches /help.
     try:
-        await application.bot.set_my_commands(BOT_COMMANDS)
+        await application.bot.set_my_commands(get_bot_commands())
     except Exception as e:
         logging.warning(f"Could not publish bot commands: {e}")
 

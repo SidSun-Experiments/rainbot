@@ -1,10 +1,18 @@
 #!/bin/bash
-cd /home/sids/stacks/rainbot
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RAINBOT_DIR="${RAINBOT_DIR:-$SCRIPT_DIR}"
+cd "$RAINBOT_DIR"
 
 if [ -f .env ]; then
   set -a
   source .env
   set +a
 fi
-cd /home/sids/stacks/rainbot
-/home/sids/stacks/rainbot/pyenv/bin/python rainbot.py
+
+RAINBOT_DIR="${RAINBOT_DIR:-$SCRIPT_DIR}"
+PYTHON_BIN="${PYTHON_BIN:-$RAINBOT_DIR/pyenv/bin/python}"
+
+cd "$RAINBOT_DIR"
+exec "$PYTHON_BIN" rainbot.py

@@ -5,10 +5,10 @@ After=pipewire.service wireplumber.service network.target sound.target
 
 [Service]
 Type=simple
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
-Environment=XDG_RUNTIME_DIR=/run/user/1000
-WorkingDirectory=/home/sids/stacks/rainbot
-ExecStart=/home/sids/stacks/rainbot/start.sh
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+Environment=XDG_RUNTIME_DIR=%t
+WorkingDirectory=%h/rainbot
+ExecStart=%h/rainbot/start.sh
 Restart=always
 RestartSec=10
 
