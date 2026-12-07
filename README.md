@@ -127,6 +127,7 @@ the container can reach host D-Bus and runtime sockets.
 - `AIRPLAY_NAME` — name shown in the AirPlay picker (default `Rainbot`).
 - `AIRPLAY_OUTPUT` — audio backend in the container: `pipewire` (default), `pulseaudio` or `alsa`.
 - `AIRPLAY_IMAGE` — container image with explicit registry (default `docker.io/mikebrady/shairport-sync:latest`).
+- `AIRPLAY_DEFAULT_VOLUME` — initial AirPlay 2 volume advertised on connect, `0`–`100` (default `80`, translated to shairport-sync's `-30.0`–`0.0` dB scale).
 
 ### Running as a Systemd Service
 To ensure Rainbot runs in the background and starts on boot:

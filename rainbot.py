@@ -1,6 +1,7 @@
 
 import logging
 import os
+import platform
 import asyncio
 import json
 import subprocess
@@ -57,6 +58,9 @@ AIRPLAY_NAME = os.environ.get("AIRPLAY_NAME", "Rainbot")
 # shairport-sync audio backend inside the container: pipewire | pulseaudio | alsa
 AIRPLAY_OUTPUT = os.environ.get("AIRPLAY_OUTPUT", "pipewire")
 AIRPLAY_IMAGE = os.environ.get("AIRPLAY_IMAGE", "").strip() or "docker.io/mikebrady/shairport-sync:latest"
+# Initial AirPlay 2 volume advertised on connect, as a 0-100 percentage
+# (translated to shairport-sync's -30.0..0.0 dB AirPlay volume scale).
+AIRPLAY_DEFAULT_VOLUME_RAW = os.environ.get("AIRPLAY_DEFAULT_VOLUME", "").strip() or "80"
 AIRPLAY_CONTAINER = "rainbot-airplay"
 AIRPLAY_POLL_INTERVAL = 2
 # After the bot takes the speaker, don't re-enable the receiver for this long
@@ -414,6 +418,21 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Downloaded: {os.path.basename(filename)}")
     await play_file(filename, update.message.reply_text)
 
+def ytdlp_release_asset():
+    """Return the yt-dlp GitHub release binary name for the current OS/arch."""
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    if system == "linux":
+        if machine in ("x86_64", "amd64"):
+            return "yt-dlp_linux"
+        if machine in ("aarch64", "arm64"):
+            return "yt-dlp_linux_aarch64"
+        # Other Linux architectures (e.g. armv7l): arch-independent zipimport binary
+        return "yt-dlp"
+    if system == "darwin":
+        return "yt-dlp_macos"
+    return "yt-dlp"
+
 async def update_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_allowed(update): return
 
@@ -432,11 +451,12 @@ async def update_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-    await update.message.reply_text("⏳ Downloading latest yt-dlp...")
+    asset = ytdlp_release_asset()
+    await update.message.reply_text(f"⏳ Downloading latest yt-dlp ({asset})...")
 
     cmd = [
-        "curl", "-L",
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
+        "curl", "-fL",
+        f"https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}",
         "-o", f"{YTDLP_PATH}.tmp"
     ]
 
@@ -770,12 +790,41 @@ async def is_bot_playing():
     except ValueError:
         return False
 
+def airplay_volume_pct_to_db(raw_value, default_pct=80.0):
+    """Translate a 0-100 percentage to shairport-sync's AirPlay volume scale
+    (-30.0 dB = 0%, 0.0 dB = 100%)."""
+    try:
+        pct = float(raw_value)
+    except (TypeError, ValueError):
+        logging.warning(f"Invalid AIRPLAY_DEFAULT_VOLUME={raw_value!r}; defaulting to {default_pct:g}%")
+        pct = default_pct
+    pct = max(0.0, min(100.0, pct))
+    db = -30.0 + (pct / 100.0) * 30.0
+    # Avoid -0.00 formatting
+    return round(db, 2) + 0.0
+
+def write_airplay_config(runtime_dir):
+    """Write a minimal shairport-sync.conf setting default_airplay_volume and
+    return its absolute host path for bind-mounting into the container."""
+    vol_db = airplay_volume_pct_to_db(AIRPLAY_DEFAULT_VOLUME_RAW)
+    if os.path.isdir(runtime_dir):
+        conf_path = os.path.join(runtime_dir, "rainbot-shairport-sync.conf")
+    else:
+        conf_path = os.path.join(DOWNLOAD_DIR, ".shairport-sync.conf")
+    conf_path = os.path.abspath(conf_path)
+    # libconfig requires a float literal (with decimal point) for default_airplay_volume.
+    content = f"general = {{\n    default_airplay_volume = {vol_db:.2f};\n}};\n"
+    with open(conf_path, "w") as f:
+        f.write(content)
+    return conf_path
+
 def airplay_podman_cmd():
     # Rootless Podman with --userns=keep-id and --user <uid>:<gid> maps the
     # invoking host user directly into the container so shairport-sync can
     # access this user's PipeWire socket as well as host avahi (via system D-Bus).
     uid, gid = os.getuid(), os.getgid()
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    conf_path = write_airplay_config(runtime_dir)
     cmd = [
         "podman", "run", "--rm", "--name", AIRPLAY_CONTAINER,
         "--net", "host",
@@ -792,6 +841,7 @@ def airplay_podman_cmd():
     cmd += [
         "-e", "ENABLE_AVAHI=0",
         "-e", "XDG_RUNTIME_DIR=/tmp",
+        "-v", f"{conf_path}:/etc/shairport-sync.conf:ro",
         "-v", f"{runtime_dir}/pipewire-0:/tmp/pipewire-0",
         "-v", "/var/run/dbus:/var/run/dbus",
         "-v", "/var/run/avahi-daemon:/var/run/avahi-daemon",

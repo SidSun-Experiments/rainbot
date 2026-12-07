@@ -2,3 +2,5 @@
 pyenv/
 __pycache__/
 downloads/
+yt-dlp
+yt-dlp.tmp
